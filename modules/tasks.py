@@ -33,24 +33,6 @@ def is_task_assigned_to(conn, tarefa_id: int, usuario_id: int) -> bool:
     ).fetchone()
     return row is not None
 
-def _insert_task_dev(conn, tarefa_id: int, usuario_id: int) -> None:
-    if is_postgres():
-        conn.execute(
-            """
-            INSERT INTO desenvolvedores_tarefas (tarefa_id, usuario_id)
-            VALUES (?, ?)
-            ON CONFLICT DO NOTHING
-            """,
-            (tarefa_id, usuario_id),
-        )
-    else:
-        conn.execute(
-            """
-            INSERT OR IGNORE INTO desenvolvedores_tarefas (tarefa_id, usuario_id)
-            VALUES (?, ?)
-            """,
-            (tarefa_id, usuario_id),
-        )
 
 def _ensure_can_modify_task(conn, actor: dict, tarefa_id: int) -> None:
     if has_permission(actor, "tarefas:editar_qualquer"):
@@ -195,6 +177,107 @@ def create_task(
         )
 
     return tarefa_id, codigo
+
+
+def move_task_stage(
+    actor: dict,
+    tarefa_id: int,
+    nova_etapa: str,
+    motivo: str = "",
+    resultado_entrega: str = "",
+    validador_id: int | None = None,
+) -> None:
+    """Movimenta a tarefa preservando histórico, acumulando tempo e suportando reabertura."""
+    if nova_etapa not in config.STAGES:
+        raise ValueError(f"Etapa inválida: {nova_etapa}")
+
+    ts = now_iso()
+    with get_connection() as conn:
+        _ensure_can_modify_task(conn, actor, tarefa_id)
+        row = conn.execute("SELECT * FROM tarefas WHERE id = ?", (tarefa_id,)).fetchone()
+        if not row:
+            raise ValueError("Tarefa não encontrada.")
+
+        etapa_anterior = row["etapa_atual"]
+        if etapa_anterior == nova_etapa:
+            return
+
+        ciclo = int(row["ciclo_atual"])
+        is_reopening = etapa_anterior == "CONCLUIDA" or (
+            etapa_anterior == "FINALIZACAO" and nova_etapa == "DESENVOLVIMENTO"
+        )
+        if is_reopening:
+            if not has_permission(actor, "tarefas:reabrir") and etapa_anterior == "CONCLUIDA":
+                raise PermissionError("Apenas Admin ou Gestor pode reabrir tarefas concluídas.")
+            ciclo += 1
+
+        close_open_stage_timers(conn, tarefa_id, fim_em=ts)
+        if nova_etapa in ("PROJETO", "DESENVOLVIMENTO", "FINALIZACAO"):
+            open_stage_timer(conn, tarefa_id, nova_etapa, ciclo=ciclo, inicio_em=ts)
+
+        data_dev = row["data_entrada_dev"] or (ts if nova_etapa == "DESENVOLVIMENTO" else None)
+        data_fin = row["data_entrada_finalizacao"] or (ts if nova_etapa == "FINALIZACAO" else None)
+        data_conclusao = ts if nova_etapa == "CONCLUIDA" else (None if is_reopening else row["data_conclusao"])
+        pct = 100 if nova_etapa == "CONCLUIDA" else row["percentual_conclusao"]
+
+        conn.execute(
+            """
+            UPDATE tarefas
+            SET etapa_atual = ?,
+                ciclo_atual = ?,
+                percentual_conclusao = ?,
+                data_entrada_dev = ?,
+                data_entrada_finalizacao = ?,
+                data_conclusao = ?,
+                validador_id = COALESCE(?, validador_id),
+                resultado_entrega_enc = COALESCE(?, resultado_entrega_enc),
+                ultima_atualizacao = ?
+            WHERE id = ?
+            """,
+            (
+                nova_etapa,
+                ciclo,
+                pct,
+                data_dev,
+                data_fin,
+                data_conclusao,
+                validador_id,
+                encrypt_text(resultado_entrega.strip()) if resultado_entrega.strip() else None,
+                ts,
+                tarefa_id,
+            ),
+        )
+
+        tipo = "REABERTURA" if etapa_anterior == "CONCLUIDA" else "MOVIMENTACAO"
+        desc = f"Movida de {etapa_anterior} para {nova_etapa} (Ciclo {ciclo})."
+        if motivo.strip():
+            desc += f" Observação: {motivo.strip()}"
+
+        conn.execute(
+            """
+            INSERT INTO movimentacoes (tarefa_id, usuario_id, etapa_origem, etapa_destino, ciclo, motivo_enc, data_hora)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (tarefa_id, actor["id"], etapa_anterior, nova_etapa, ciclo, encrypt_text(motivo.strip() or desc), ts),
+        )
+        log_task_history(
+            tarefa_id=tarefa_id,
+            usuario_id=actor["id"],
+            tipo_movimentacao=tipo,
+            etapa_anterior=etapa_anterior,
+            nova_etapa=nova_etapa,
+            descricao=desc,
+            percentual=pct,
+            conn=conn,
+        )
+        log_audit(
+            acao=tipo,
+            entidade="tarefas",
+            usuario_id=actor["id"],
+            entidade_id=tarefa_id,
+            detalhes=f"{row['codigo']}: {etapa_anterior} -> {nova_etapa} (ciclo {ciclo})",
+            conn=conn,
+        )
 
 
 def register_task_progress(
